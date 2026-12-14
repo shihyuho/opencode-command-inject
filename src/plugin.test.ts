@@ -1,6 +1,11 @@
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { CommandInjectPlugin, createCommandInjectPlugin } from "./plugin"
+import {
+  CommandInjectPlugin,
+  createCommandInjectPlugin,
+  type CommandInjectPluginDefinition,
+  type CommandInjectPluginOptions,
+} from "./plugin"
 import { withTempDir, writeText } from "./test-utils/temp-dir"
 
 vi.mock("./skills/discovery", () => ({
@@ -13,16 +18,80 @@ vi.mock("./config", () => ({
 
 import { discoverSkills } from "./skills/discovery"
 import { loadPluginConfig } from "./config"
+import DefaultCommandInjectPlugin from "../index"
 
-function createPluginInput(directory: string) {
-  return {
-    directory,
-    client: {} as Parameters<typeof CommandInjectPlugin>[0]["client"],
-    worktree: "",
-    serverUrl: new URL("http://localhost:3000"),
-    project: {} as Parameters<typeof CommandInjectPlugin>[0]["project"],
-    $: {} as Parameters<typeof CommandInjectPlugin>[0]["$"],
+type PluginContext = Parameters<CommandInjectPluginDefinition["setup"]>[0]
+
+interface AddedCommand {
+  name: string
+  description?: string
+  execute: (input: {
+    sessionID: string
+    prompt: { text: string; files?: Array<{ uri: string }>; [key: string]: unknown }
+    delivery: "steer" | "queue"
+  }) => Promise<void>
+}
+
+interface ExistingCommand {
+  name: string
+  description?: string
+}
+
+function createPluginContext(
+  directory: string,
+  existing: ExistingCommand[] = []
+): {
+  context: PluginContext
+  added: AddedCommand[]
+  prompts: Array<Record<string, unknown>>
+  list: ReturnType<typeof vi.fn>
+  transform: ReturnType<typeof vi.fn>
+  prompt: ReturnType<typeof vi.fn>
+} {
+  const added: AddedCommand[] = []
+  const prompts: Array<Record<string, unknown>> = []
+
+  const list = vi.fn(async () => ({
+    location: { directory },
+    data: existing,
+  }))
+
+  const transform = vi.fn(
+    async (callback: (editor: { add: (definition: AddedCommand) => void }) => void) => {
+      callback({ add: (definition) => added.push(definition) })
+      return { dispose: async () => {} }
+    }
+  )
+
+  const prompt = vi.fn(async (input: Record<string, unknown>) => {
+    prompts.push(input)
+  })
+
+  const context = {
+    location: { directory },
+    command: { list, transform },
+    session: { prompt },
   }
+
+  return {
+    context: context as unknown as PluginContext,
+    added,
+    prompts,
+    list,
+    transform,
+    prompt,
+  }
+}
+
+async function setupPlugin(
+  directory: string,
+  options?: CommandInjectPluginOptions,
+  existing: ExistingCommand[] = []
+) {
+  const fake = createPluginContext(directory, existing)
+  const plugin = createCommandInjectPlugin(options)
+  await plugin.setup(fake.context)
+  return fake
 }
 
 afterEach(() => {
@@ -31,10 +100,22 @@ afterEach(() => {
 
 beforeEach(() => {
   vi.mocked(loadPluginConfig).mockResolvedValue({})
+  vi.mocked(discoverSkills).mockResolvedValue([])
+})
+
+describe("CommandInjectPlugin", () => {
+  it("is a V2 plugin definition", () => {
+    expect(CommandInjectPlugin.id).toBe("opencode-command-inject")
+    expect(typeof CommandInjectPlugin.setup).toBe("function")
+  })
+
+  it("is the package default export", () => {
+    expect(DefaultCommandInjectPlugin).toBe(CommandInjectPlugin)
+  })
 })
 
 describe("CommandInjectPlugin discovery integration", () => {
-  it("discovers skills and injects skill aliases by default", async () => {
+  it("discovers skills and registers skill aliases by default", async () => {
     vi.mocked(discoverSkills).mockResolvedValue([
       {
         name: "review",
@@ -46,35 +127,30 @@ describe("CommandInjectPlugin discovery integration", () => {
     ])
 
     await withTempDir(async (dir) => {
-      const hooks = await CommandInjectPlugin(createPluginInput(dir))
-      const config = { command: {} as Record<string, { template: string; description: string }> }
-      await hooks.config?.(config as never)
+      const fake = await setupPlugin(dir)
 
       expect(discoverSkills).toHaveBeenCalledWith({
         projectRoot: dir,
         logger: expect.objectContaining({ warn: expect.any(Function) }),
       })
-      expect(config.command["skill:review"]).toEqual({
-        description: "Run review",
-        template: "Use skill review",
-      })
+
+      const review = fake.added.find((command) => command.name === "skill:review")
+      expect(review?.description).toBe("Run review")
     })
   })
 
-  it("preserves make and package commands when discovery finds no skills", async () => {
+  it("registers make and package commands when discovery finds no skills", async () => {
     vi.mocked(discoverSkills).mockResolvedValue([])
 
     await withTempDir(async (dir) => {
       await writeText(join(dir, "Makefile"), "build: ## Build app")
       await writeText(join(dir, "package.json"), JSON.stringify({ scripts: { start: "node index.js" } }))
 
-      const hooks = await CommandInjectPlugin(createPluginInput(dir))
-      const config = { command: {} as Record<string, { template: string; description: string }> }
-      await hooks.config?.(config as never)
+      const fake = await setupPlugin(dir)
+      const commandNames = fake.added.map((command) => command.name)
 
-      expect(config.command).toHaveProperty("make:build")
-      expect(config.command).toHaveProperty("npm:start")
-      expect(Object.keys(config.command).filter((key) => key.startsWith("skill:"))).toEqual([])
+      expect(commandNames).toEqual(expect.arrayContaining(["make:build", "npm:start"]))
+      expect(commandNames.filter((name) => name.startsWith("skill:"))).toEqual([])
     })
   })
 
@@ -88,21 +164,14 @@ describe("CommandInjectPlugin discovery integration", () => {
       },
     ])
 
-    const plugin = createCommandInjectPlugin({
-      loadedSkills: [{ name: "review", description: "Manual review", template: "manual $ARGUMENTS" }],
-    })
-
     await withTempDir(async (dir) => {
-      const hooks = await plugin(createPluginInput(dir))
-      const config = { command: {} as Record<string, { template: string; description: string }> }
-
-      await hooks.config?.({ command: config.command } as never)
+      const fake = await setupPlugin(dir, {
+        loadedSkills: [{ name: "review", description: "Manual review", template: "manual $ARGUMENTS" }],
+      })
 
       expect(discoverSkills).not.toHaveBeenCalled()
-      expect(config.command["skill:review"]).toEqual({
-        description: "Manual review",
-        template: "manual $ARGUMENTS",
-      })
+      const review = fake.added.find((command) => command.name === "skill:review")
+      expect(review?.description).toBe("Manual review")
     })
   })
 
@@ -117,22 +186,15 @@ describe("CommandInjectPlugin discovery integration", () => {
       },
     ])
 
-    const plugin = createCommandInjectPlugin({
-      discoverSkills: true,
-      loadedSkills: [{ name: "review", description: "Manual review", template: "manual $ARGUMENTS" }],
-    })
-
     await withTempDir(async (dir) => {
-      const hooks = await plugin(createPluginInput(dir))
-      const config = { command: {} as Record<string, { template: string; description: string }> }
-
-      await hooks.config?.({ command: config.command } as never)
+      const fake = await setupPlugin(dir, {
+        discoverSkills: true,
+        loadedSkills: [{ name: "review", description: "Manual review", template: "manual $ARGUMENTS" }],
+      })
 
       expect(discoverSkills).toHaveBeenCalled()
-      expect(config.command["skill:review"]).toEqual({
-        description: "Manual review",
-        template: "manual $ARGUMENTS",
-      })
+      const review = fake.added.find((command) => command.name === "skill:review")
+      expect(review?.description).toBe("Manual review")
       expect(warnSpy).toHaveBeenCalledWith(
         "[command-inject] duplicate discovered skill 'review', keeping manually provided version"
       )
@@ -151,20 +213,16 @@ describe("CommandInjectPlugin discovery integration", () => {
       },
     ])
 
-    const plugin = createCommandInjectPlugin({
-      discoverSkills: false,
-      loadedSkills: [{ name: "manual", description: "Manual only", template: "manual $ARGUMENTS" }],
-    })
-
     await withTempDir(async (dir) => {
-      const hooks = await plugin(createPluginInput(dir))
-      const config = { command: {} as Record<string, { template: string; description: string }> }
-
-      await hooks.config?.({ command: config.command } as never)
+      const fake = await setupPlugin(dir, {
+        discoverSkills: false,
+        loadedSkills: [{ name: "manual", description: "Manual only", template: "manual $ARGUMENTS" }],
+      })
+      const commandNames = fake.added.map((command) => command.name)
 
       expect(discoverSkills).not.toHaveBeenCalled()
-      expect(config.command).toHaveProperty("skill:manual")
-      expect(config.command).not.toHaveProperty("skill:review")
+      expect(commandNames).toContain("skill:manual")
+      expect(commandNames).not.toContain("skill:review")
     })
   })
 
@@ -178,18 +236,74 @@ describe("CommandInjectPlugin discovery integration", () => {
       },
     ])
 
-    const plugin = createCommandInjectPlugin({
-      loadedSkills: [],
+    await withTempDir(async (dir) => {
+      const fake = await setupPlugin(dir, { loadedSkills: [] })
+
+      expect(discoverSkills).toHaveBeenCalled()
+      expect(fake.added.map((command) => command.name)).toContain("skill:review")
+    })
+  })
+
+  it("skips commands that already exist in OpenCode", async () => {
+    vi.mocked(discoverSkills).mockResolvedValue([
+      {
+        name: "review",
+        description: "Discovered review",
+        template: "discovered $ARGUMENTS",
+        sourcePath: "/tmp/review/SKILL.md",
+      },
+    ])
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {})
+
+    await withTempDir(async (dir) => {
+      const fake = await setupPlugin(dir, {}, [{ name: "skill:review", description: "existing" }])
+
+      expect(fake.added).toEqual([])
+      expect(fake.transform).not.toHaveBeenCalled()
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("skill:review"))
+    })
+
+    warnSpy.mockRestore()
+  })
+
+  it("executes registered commands with the command template and arguments", async () => {
+    await withTempDir(async (dir) => {
+      const fake = await setupPlugin(dir, {
+        discoverSkills: false,
+        loadedSkills: [{ name: "greet", description: "Greet", template: "echo hello $ARGUMENTS" }],
+      })
+      const greet = fake.added.find((command) => command.name === "skill:greet")
+      expect(greet).toBeDefined()
+
+      await greet?.execute({
+        sessionID: "ses_test",
+        prompt: { text: "world", files: [{ uri: "file:///project/a.ts" }] },
+        delivery: "steer",
+      })
+
+      expect(fake.prompt).toHaveBeenCalledWith({
+        sessionID: "ses_test",
+        text: "echo hello world",
+        files: [{ uri: "file:///project/a.ts" }],
+        delivery: "steer",
+      })
+    })
+  })
+
+  it("registers no commands when all sources are disabled", async () => {
+    vi.mocked(loadPluginConfig).mockResolvedValue({
+      sources: {
+        makefile: { disable: true },
+        "npm-scripts": { disable: true },
+        skill: { disable: true },
+      },
     })
 
     await withTempDir(async (dir) => {
-      const hooks = await plugin(createPluginInput(dir))
-      const config = { command: {} as Record<string, { template: string; description: string }> }
+      const fake = await setupPlugin(dir)
 
-      await hooks.config?.({ command: config.command } as never)
-
-      expect(discoverSkills).toHaveBeenCalled()
-      expect(config.command).toHaveProperty("skill:review")
+      expect(fake.added).toEqual([])
+      expect(fake.transform).not.toHaveBeenCalled()
     })
   })
 
@@ -201,19 +315,17 @@ describe("CommandInjectPlugin discovery integration", () => {
           "npm-scripts": {},
         },
       })
-      vi.mocked(discoverSkills).mockResolvedValue([])
 
       await withTempDir(async (dir) => {
         await writeText(join(dir, "Makefile"), "build: ## Build app\ntest: ## Run tests")
         await writeText(join(dir, "package.json"), JSON.stringify({ scripts: { start: "node index.js" } }))
 
-        const hooks = await CommandInjectPlugin(createPluginInput(dir))
-        const config = { command: {} as Record<string, { template: string; description: string }> }
-        await hooks.config?.(config as never)
+        const fake = await setupPlugin(dir)
 
         expect(loadPluginConfig).toHaveBeenCalledWith(dir)
-        expect(config.command).toHaveProperty("make:build")
-        expect(config.command).toHaveProperty("npm:start")
+        expect(fake.added.map((command) => command.name)).toEqual(
+          expect.arrayContaining(["make:build", "npm:start"])
+        )
       })
     })
 
@@ -224,18 +336,16 @@ describe("CommandInjectPlugin discovery integration", () => {
           "npm-scripts": { disable: false },
         },
       })
-      vi.mocked(discoverSkills).mockResolvedValue([])
 
       await withTempDir(async (dir) => {
         await writeText(join(dir, "Makefile"), "build: ## Build app")
         await writeText(join(dir, "package.json"), JSON.stringify({ scripts: { start: "node index.js" } }))
 
-        const hooks = await CommandInjectPlugin(createPluginInput(dir))
-        const config = { command: {} as Record<string, { template: string; description: string }> }
-        await hooks.config?.(config as never)
+        const fake = await setupPlugin(dir)
+        const commandNames = fake.added.map((command) => command.name)
 
-        expect(config.command).not.toHaveProperty("make:build")
-        expect(config.command).toHaveProperty("npm:start")
+        expect(commandNames).not.toContain("make:build")
+        expect(commandNames).toContain("npm:start")
       })
     })
 
@@ -255,28 +365,23 @@ describe("CommandInjectPlugin discovery integration", () => {
       ])
 
       await withTempDir(async (dir) => {
-        const hooks = await CommandInjectPlugin(createPluginInput(dir))
-        const config = { command: {} as Record<string, { template: string; description: string }> }
-        await hooks.config?.(config as never)
+        const fake = await setupPlugin(dir)
 
-        expect(config.command).not.toHaveProperty("skill:review")
+        expect(fake.added.map((command) => command.name)).not.toContain("skill:review")
       })
     })
 
     it("uses default disable when config is empty", async () => {
       vi.mocked(loadPluginConfig).mockResolvedValue({})
-      vi.mocked(discoverSkills).mockResolvedValue([])
 
       await withTempDir(async (dir) => {
         await writeText(join(dir, "Makefile"), "build: ## Build app")
         await writeText(join(dir, "package.json"), JSON.stringify({ scripts: { start: "node index.js" } }))
 
-        const hooks = await CommandInjectPlugin(createPluginInput(dir))
-        const config = { command: {} as Record<string, { template: string; description: string }> }
-        await hooks.config?.(config as never)
+        const fake = await setupPlugin(dir)
+        const commandNames = fake.added.map((command) => command.name)
 
-        expect(config.command).toHaveProperty("make:build")
-        expect(config.command).toHaveProperty("npm:start")
+        expect(commandNames).toEqual(expect.arrayContaining(["make:build", "npm:start"]))
       })
     })
   })

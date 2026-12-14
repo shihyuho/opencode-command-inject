@@ -1,36 +1,47 @@
 import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 
-import { createCommandInjectHooks } from "./command-inject"
+import { collectInjectedCommands, injectCommandPrompt } from "./command-inject"
 import type { CommandInfo } from "../command-sources"
+import type { CommandInjectConfig } from "../config"
+import type { LoadedSkillCommandInput } from "../command-sources"
 import { withTempDir, writeText } from "../test-utils/temp-dir"
 
-describe("createCommandInjectHooks", () => {
-  it("injects make and npm commands during startup", async () => {
+interface CollectOptions {
+  projectRoot: string
+  logger?: { warn: (message: string) => void }
+  existingCommands?: CommandInfo[]
+  loadedSkills?: LoadedSkillCommandInput[]
+  config?: CommandInjectConfig
+}
+
+function collect(options: CollectOptions): Promise<CommandInfo[]> {
+  return collectInjectedCommands({
+    projectRoot: options.projectRoot,
+    logger: options.logger ?? { warn: vi.fn() },
+    existingCommands: options.existingCommands ?? [],
+    loadedSkills: options.loadedSkills,
+    config: options.config,
+  })
+}
+
+function names(commands: CommandInfo[]): string[] {
+  return commands.map((command) => command.name)
+}
+
+describe("collectInjectedCommands", () => {
+  it("loads make and npm commands during startup", async () => {
     await withTempDir(async (dir) => {
       await writeText(join(dir, "Makefile"), "build: ## Build app")
       await writeText(join(dir, "package.json"), JSON.stringify({ scripts: { test: "vitest" } }))
 
-      const existingCommands: CommandInfo[] = [
-        { name: "skill:demo", description: "demo", template: "demo $ARGUMENTS" },
-      ]
-      const hooks = await createCommandInjectHooks({
-        projectRoot: dir,
-        logger: { warn: vi.fn() },
-        existingCommands,
-      })
+      const commands = await collect({ projectRoot: dir })
 
-      const configFn = hooks.config as (config: { command?: Record<string, unknown> }) => Promise<void>
-      const config: { command?: Record<string, { template: string; description: string }> } = {}
-      await configFn(config)
-
-      expect(hooks).toHaveProperty("command.execute.before")
-      expect(config.command).toHaveProperty("make:build")
-      expect(config.command).toHaveProperty("npm:test")
+      expect(names(commands)).toEqual(expect.arrayContaining(["make:build", "npm:test"]))
     })
   })
 
-  it("injects split Makefile declarations without duplicate warnings", async () => {
+  it("loads split Makefile declarations without duplicate warnings", async () => {
     await withTempDir(async (dir) => {
       await writeText(
         join(dir, "Makefile"),
@@ -44,19 +55,10 @@ describe("createCommandInjectHooks", () => {
       )
       const warn = vi.fn<(message: string) => void>()
 
-      const hooks = await createCommandInjectHooks({
-        projectRoot: dir,
-        logger: { warn },
-        existingCommands: [],
-      })
+      const commands = await collect({ projectRoot: dir, logger: { warn } })
+      const deploy = commands.find((command) => command.name === "make:deploy-web")
 
-      const configFn = hooks.config as (config: {
-        command?: Record<string, { template: string; description: string }>
-      }) => Promise<void>
-      const config: { command?: Record<string, { template: string; description: string }> } = {}
-      await configFn(config)
-
-      expect(config.command?.["make:deploy-web"].description).toBe("Deploy web components")
+      expect(deploy?.description).toBe("Deploy web components")
       expect(warn).not.toHaveBeenCalledWith(
         expect.stringContaining("duplicate command 'make:deploy-web'")
       )
@@ -68,23 +70,17 @@ describe("createCommandInjectHooks", () => {
       await writeText(join(dir, "Makefile"), "build: ## Build app")
       await writeText(join(dir, "package.json"), JSON.stringify({ packageManager: "pnpm@10.0.0", scripts: { test: "vitest" } }))
 
-      const hooks = await createCommandInjectHooks({
+      const commands = await collect({
         projectRoot: dir,
-        logger: { warn: vi.fn() },
-        existingCommands: [],
         loadedSkills: [{ name: "review", description: "Review", template: "echo" }],
       })
 
-      const configFn = hooks.config as (config: { command?: Record<string, unknown> }) => Promise<void>
-      const config: { command?: Record<string, { template: string; description: string }> } = {}
-      await configFn(config)
-
-      expect(config.command).toHaveProperty("make:build")
-      expect(config.command).toHaveProperty("pnpm:test")
-      expect(config.command).toHaveProperty("skill:review")
-      expect(config.command).not.toHaveProperty("build")
-      expect(config.command).not.toHaveProperty("test")
-      expect(config.command).not.toHaveProperty("review")
+      expect(names(commands)).toEqual(
+        expect.arrayContaining(["make:build", "pnpm:test", "skill:review"])
+      )
+      expect(names(commands)).not.toContain("build")
+      expect(names(commands)).not.toContain("test")
+      expect(names(commands)).not.toContain("review")
     })
   })
 
@@ -93,10 +89,8 @@ describe("createCommandInjectHooks", () => {
       await writeText(join(dir, "Makefile"), "build: ## Build app")
       await writeText(join(dir, "package.json"), JSON.stringify({ packageManager: "pnpm@10.0.0", scripts: { test: "vitest" } }))
 
-      const hooks = await createCommandInjectHooks({
+      const commands = await collect({
         projectRoot: dir,
-        logger: { warn: vi.fn() },
-        existingCommands: [],
         loadedSkills: [{ name: "review:security", description: "Security review", template: "echo" }],
         config: {
           command_name_prefix: {
@@ -117,16 +111,12 @@ describe("createCommandInjectHooks", () => {
         },
       })
 
-      const configFn = hooks.config as (config: { command?: Record<string, unknown> }) => Promise<void>
-      const config: { command?: Record<string, { template: string; description: string }> } = {}
-      await configFn(config)
-
-      expect(config.command).toHaveProperty("make:build")
-      expect(config.command).toHaveProperty("test")
-      expect(config.command).toHaveProperty("review:security")
-      expect(config.command).not.toHaveProperty("pnpm:test")
-      expect(config.command).not.toHaveProperty("skill:review:security")
-      expect(config.command).not.toHaveProperty("custom:review:security")
+      expect(names(commands)).toEqual(
+        expect.arrayContaining(["make:build", "test", "review:security"])
+      )
+      expect(names(commands)).not.toContain("pnpm:test")
+      expect(names(commands)).not.toContain("skill:review:security")
+      expect(names(commands)).not.toContain("custom:review:security")
     })
   })
 
@@ -135,10 +125,8 @@ describe("createCommandInjectHooks", () => {
       await writeText(join(dir, "Makefile"), "build: ## Build app")
       await writeText(join(dir, "package.json"), JSON.stringify({ packageManager: "pnpm@10.0.0", scripts: { test: "vitest" } }))
 
-      const hooks = await createCommandInjectHooks({
+      const commands = await collect({
         projectRoot: dir,
-        logger: { warn: vi.fn() },
-        existingCommands: [],
         loadedSkills: [{ name: "review:security", description: "Security review", template: "echo" }],
         config: {
           command_name_prefix: {
@@ -161,15 +149,11 @@ describe("createCommandInjectHooks", () => {
         },
       })
 
-      const configFn = hooks.config as (config: { command?: Record<string, unknown> }) => Promise<void>
-      const config: { command?: Record<string, { template: string; description: string }> } = {}
-      await configFn(config)
-
-      expect(config.command).toHaveProperty("maker:build")
-      expect(config.command).toHaveProperty("test")
-      expect(config.command).toHaveProperty("custom:review:security")
-      expect(config.command).not.toHaveProperty("make:build")
-      expect(config.command).not.toHaveProperty("skill:review:security")
+      expect(names(commands)).toEqual(
+        expect.arrayContaining(["maker:build", "test", "custom:review:security"])
+      )
+      expect(names(commands)).not.toContain("make:build")
+      expect(names(commands)).not.toContain("skill:review:security")
     })
   })
 
@@ -178,13 +162,13 @@ describe("createCommandInjectHooks", () => {
       await writeText(join(dir, "Makefile"), "build: ## Build app")
       const warn = vi.fn<(message: string) => void>()
 
-      const hooks = await createCommandInjectHooks({
+      const commands = await collect({
         projectRoot: dir,
         logger: { warn },
         existingCommands: [{ name: "make:build", description: "existing", template: "custom build" }],
       })
 
-      expect(hooks).toHaveProperty("command.execute.before")
+      expect(names(commands)).not.toContain("make:build")
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("make:build"))
     })
   })
@@ -194,7 +178,7 @@ describe("createCommandInjectHooks", () => {
       await writeText(join(dir, "Makefile"), "build: ## Build app")
       const warn = vi.fn<(message: string) => void>()
 
-      const hooks = await createCommandInjectHooks({
+      const commands = await collect({
         projectRoot: dir,
         logger: { warn },
         existingCommands: [{ name: "build", description: "existing", template: "existing build" }],
@@ -205,22 +189,8 @@ describe("createCommandInjectHooks", () => {
         },
       })
 
-      const configFn = hooks.config as (config: {
-        command?: Record<string, { template: string; description: string }>
-      }) => Promise<void>
-      const config = {
-        command: {
-          build: {
-            template: "existing build",
-            description: "existing",
-          },
-        },
-      }
-
-      await configFn(config)
-
-      expect(config.command).toHaveProperty("build")
-      expect(config.command).toHaveProperty("make:build")
+      expect(names(commands)).toContain("make:build")
+      expect(names(commands)).not.toContain("build")
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("[command-inject]"))
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("customized command name collision on 'build'"))
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("makefile"))
@@ -233,7 +203,7 @@ describe("createCommandInjectHooks", () => {
       await writeText(join(dir, "Makefile"), "build: ## Build app")
       const warn = vi.fn<(message: string) => void>()
 
-      const hooks = await createCommandInjectHooks({
+      const commands = await collect({
         projectRoot: dir,
         logger: { warn },
         existingCommands: [
@@ -247,31 +217,14 @@ describe("createCommandInjectHooks", () => {
         },
       })
 
-      const configFn = hooks.config as (config: {
-        command?: Record<string, { template: string; description: string }>
-      }) => Promise<void>
-      const config = {
-        command: {
-          build: {
-            template: "existing build",
-            description: "existing raw",
-          },
-          "make:build": {
-            template: "existing make build",
-            description: "existing canonical",
-          },
-        },
-      }
-
-      await configFn(config)
-
-      expect(config.command["make:build"].description).toBe("existing canonical")
+      expect(names(commands)).not.toContain("build")
+      expect(names(commands)).not.toContain("make:build")
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("attempted canonical fallback"))
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("keeping existing"))
     })
   })
 
-  it("TEST-04 falls back only the actual collision group when config-defined commands block a customized name", async () => {
+  it("TEST-04 falls back only the actual collision group when existing commands block a customized name", async () => {
     await withTempDir(async (dir) => {
       await writeText(join(dir, "Makefile"), "build: ## Build app")
       await writeText(
@@ -280,10 +233,10 @@ describe("createCommandInjectHooks", () => {
       )
       const warn = vi.fn<(message: string) => void>()
 
-      const hooks = await createCommandInjectHooks({
+      const commands = await collect({
         projectRoot: dir,
         logger: { warn },
-        existingCommands: [],
+        existingCommands: [{ name: "build", description: "external build", template: "external build" }],
         config: {
           command_name_prefix: {
             disable: true,
@@ -299,40 +252,29 @@ describe("createCommandInjectHooks", () => {
         },
       })
 
-      const configFn = hooks.config as (config: {
-        command?: Record<string, { template: string; description: string }>
-      }) => Promise<void>
-      const config = {
-        command: {
-          build: {
-            template: "external build",
-            description: "external build",
-          },
-        },
-      }
-
-      await configFn(config)
-
-      expect(config.command).toHaveProperty("build")
-      expect(config.command).toHaveProperty("make:build")
-      expect(config.command).toHaveProperty("package:build")
-      expect(config.command).toHaveProperty("package:test")
-      expect(config.command).not.toHaveProperty("test")
+      expect(names(commands)).toEqual(
+        expect.arrayContaining(["make:build", "package:build", "package:test"])
+      )
+      expect(names(commands)).not.toContain("build")
+      expect(names(commands)).not.toContain("test")
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("customized command name collision on 'build'"))
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("makefile"))
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("make:build"))
     })
   })
 
-  it("TEST-04 keeps config-defined command precedence when canonical fallback also collides with config", async () => {
+  it("TEST-04 keeps config-defined command precedence when canonical fallback also collides", async () => {
     await withTempDir(async (dir) => {
       await writeText(join(dir, "Makefile"), "build: ## Build app")
       const warn = vi.fn<(message: string) => void>()
 
-      const hooks = await createCommandInjectHooks({
+      const commands = await collect({
         projectRoot: dir,
         logger: { warn },
-        existingCommands: [],
+        existingCommands: [
+          { name: "build", description: "external build", template: "external build" },
+          { name: "make:build", description: "external make build", template: "external make build" },
+        ],
         config: {
           command_name_prefix: {
             disable: true,
@@ -340,25 +282,8 @@ describe("createCommandInjectHooks", () => {
         },
       })
 
-      const configFn = hooks.config as (config: {
-        command?: Record<string, { template: string; description: string }>
-      }) => Promise<void>
-      const config = {
-        command: {
-          build: {
-            template: "external build",
-            description: "external build",
-          },
-          "make:build": {
-            template: "external make build",
-            description: "external make build",
-          },
-        },
-      }
-
-      await configFn(config)
-
-      expect(config.command["make:build"].description).toBe("external make build")
+      expect(names(commands)).not.toContain("build")
+      expect(names(commands)).not.toContain("make:build")
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("attempted canonical fallback"))
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("keeping existing"))
     })
@@ -372,24 +297,12 @@ describe("createCommandInjectHooks", () => {
         { name: "hello", description: "Simple name", template: "echo hi $ARGUMENTS" },
       ]
 
-      const hooks = await createCommandInjectHooks({
-        projectRoot: dir,
-        logger: { warn: vi.fn() },
-        existingCommands: [],
-        loadedSkills,
-      })
+      const commands = await collect({ projectRoot: dir, loadedSkills })
+      const byName = new Map(commands.map((command) => [command.name, command]))
 
-      const configFn = hooks.config as (config: { command?: Record<string, unknown> }) => Promise<void>
-      const config: { command?: Record<string, { template: string; description: string }> } = {}
-      await configFn(config)
-
-      // All should normalize to skill:<name>
-      expect(config.command).toHaveProperty("skill:greet")
-      expect(config.command?.["skill:greet"].description).toBe("Greet with prefix")
-      expect(config.command).toHaveProperty("skill:farewell")
-      expect(config.command?.["skill:farewell"].description).toBe("farewell")
-      expect(config.command).toHaveProperty("skill:hello")
-      expect(config.command?.["skill:hello"].description).toBe("Simple name")
+      expect(byName.get("skill:greet")?.description).toBe("Greet with prefix")
+      expect(byName.get("skill:farewell")?.description).toBe("farewell")
+      expect(byName.get("skill:hello")?.description).toBe("Simple name")
     })
   })
 
@@ -408,171 +321,56 @@ describe("createCommandInjectHooks", () => {
         { name: "farewell", description: "Say goodbye", template: "echo goodbye $ARGUMENTS" },
       ]
 
-      const hooks = await createCommandInjectHooks({
+      const commands = await collect({
         projectRoot: dir,
         logger: { warn },
         existingCommands,
         loadedSkills,
       })
+      const byName = new Map(commands.map((command) => [command.name, command]))
 
-      const configFn = hooks.config as (config: { command?: Record<string, unknown> }) => Promise<void>
-      const config: { command?: Record<string, { template: string; description: string }> } = {}
-      await configFn(config)
-
-      expect(config.command).toHaveProperty("make:build")
-      expect(config.command).toHaveProperty("make:test")
-
-      expect(config.command).toHaveProperty("npm:start")
-
-      expect(config.command).toHaveProperty("skill:greet")
-      expect(config.command?.["skill:greet"].description).toBe("existing greet")
-      expect(config.command?.["skill:greet"].template).toBe("custom greet $ARGUMENTS")
-
-      expect(config.command).toHaveProperty("skill:farewell")
-      expect(config.command?.["skill:farewell"].description).toBe("Say goodbye")
+      expect(byName.has("make:build")).toBe(true)
+      expect(byName.has("make:test")).toBe(true)
+      expect(byName.has("npm:start")).toBe(true)
+      expect(byName.has("skill:greet")).toBe(false)
+      expect(byName.get("skill:farewell")?.description).toBe("Say goodbye")
 
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("skill:greet"))
     })
   })
+})
 
-  it("command.execute.before injects template text and replaces $ARGUMENTS", async () => {
-    await withTempDir(async (dir) => {
-      const loadedSkills = [
-        { name: "greet", description: "Greet someone", template: "echo hello $ARGUMENTS" },
-      ]
+describe("injectCommandPrompt", () => {
+  const command: CommandInfo = {
+    name: "skill:greet",
+    description: "Greet someone",
+    template: "echo hello $ARGUMENTS",
+  }
 
-      const hooks = await createCommandInjectHooks({
-        projectRoot: dir,
-        logger: { warn: vi.fn() },
-        existingCommands: [],
-        loadedSkills,
-      })
-
-      const configFn = hooks.config as (config: { command?: Record<string, unknown> }) => Promise<void>
-      await configFn({})
-
-      const executeBefore = hooks["command.execute.before"] as (inp: {
-        command: string
-        arguments?: string
-      }, output: { parts: Array<{ type: string; text: string }> }) => Promise<void>
-
-      // Test with arguments - verify text is inserted at FRONT of output.parts
-      const output1 = { parts: [{ type: "existing", text: "previous content" }] as Array<{ type: string; text: string }> }
-      await executeBefore({ command: "skill:greet", arguments: "world" }, output1)
-
-      expect(output1.parts).toHaveLength(2)
-      // Verify new text is inserted at the front (index 0)
-      expect(output1.parts[0].type).toBe("text")
-      expect(output1.parts[0].text).toBe("echo hello world")
-      // Verify existing content is shifted to index 1
-      expect(output1.parts[1].type).toBe("existing")
-      expect(output1.parts[1].text).toBe("previous content")
-
-      // Test without arguments (should replace with empty string)
-      const output2 = { parts: [{ type: "existing", text: "prev" }] as Array<{ type: string; text: string }> }
-      await executeBefore({ command: "skill:greet" }, output2)
-
-      expect(output2.parts).toHaveLength(2)
-      expect(output2.parts[0].type).toBe("text")
-      expect(output2.parts[0].text).toBe("echo hello")
-      expect(output2.parts[1].text).toBe("prev")
-
-      // Test non-existent command (should not inject, existing content preserved)
-      const output3 = { parts: [{ type: "existing", text: "prev" }] as Array<{ type: string; text: string }> }
-      await executeBefore({ command: "skill:unknown", arguments: "test" }, output3)
-
-      expect(output3.parts).toHaveLength(1)
-      expect(output3.parts[0].text).toBe("prev")
-    })
+  it("replaces $ARGUMENTS with the command arguments", () => {
+    expect(injectCommandPrompt(command, { text: "world" }).text).toBe("echo hello world")
   })
 
-  it("command.execute.before replaces every $ARGUMENTS placeholder", async () => {
-    await withTempDir(async (dir) => {
-      const hooks = await createCommandInjectHooks({
-        projectRoot: dir,
-        logger: { warn: vi.fn() },
-        existingCommands: [],
-        loadedSkills: [{ name: "repeat", template: "$ARGUMENTS -> $ARGUMENTS" }],
-      })
-
-      const configFn = hooks.config as (config: { command?: Record<string, unknown> }) => Promise<void>
-      await configFn({})
-
-      const executeBefore = hooks["command.execute.before"] as (inp: {
-        command: string
-        arguments?: string
-      }, output: { parts: Array<{ type: string; text: string }> }) => Promise<void>
-
-      const output = { parts: [] as Array<{ type: string; text: string }> }
-      await executeBefore({ command: "skill:repeat", arguments: "echo" }, output)
-
-      expect(output.parts[0].text).toBe("echo -> echo")
-    })
+  it("replaces $ARGUMENTS with an empty string when no arguments are supplied", () => {
+    expect(injectCommandPrompt(command, { text: "" }).text).toBe("echo hello")
   })
 
-  it("command.execute.before does not intercept commands already present in config", async () => {
-    await withTempDir(async (dir) => {
-      const hooks = await createCommandInjectHooks({
-        projectRoot: dir,
-        logger: { warn: vi.fn() },
-        existingCommands: [],
-        loadedSkills: [{ name: "greet", template: "echo hello $ARGUMENTS" }],
-      })
+  it("replaces every $ARGUMENTS placeholder", () => {
+    const repeated: CommandInfo = {
+      name: "skill:repeat",
+      description: "Repeat",
+      template: "$ARGUMENTS -> $ARGUMENTS",
+    }
 
-      const configFn = hooks.config as (config: {
-        command?: Record<string, { template: string; description: string }>
-      }) => Promise<void>
-      const executeBefore = hooks["command.execute.before"] as (inp: {
-        command: string
-        arguments?: string
-      }, output: { parts: Array<{ type: string; text: string }> }) => Promise<void>
-
-      const config = {
-        command: {
-          "skill:greet": {
-            template: "external greet",
-            description: "external",
-          },
-        },
-      }
-
-      await configFn(config)
-
-      const output = { parts: [{ type: "existing", text: "prev" }] as Array<{ type: string; text: string }> }
-      await executeBefore({ command: "skill:greet", arguments: "world" }, output)
-
-      expect(config.command["skill:greet"].template).toBe("external greet")
-      expect(output.parts).toHaveLength(1)
-      expect(output.parts[0].text).toBe("prev")
-    })
+    expect(injectCommandPrompt(repeated, { text: "echo" }).text).toBe("echo -> echo")
   })
 
-  it("warns when config already contains the command name", async () => {
-    await withTempDir(async (dir) => {
-      const warn = vi.fn<(message: string) => void>()
-      const hooks = await createCommandInjectHooks({
-        projectRoot: dir,
-        logger: { warn },
-        existingCommands: [],
-        loadedSkills: [{ name: "greet", template: "echo hello $ARGUMENTS" }],
-      })
+  it("preserves the other prompt fields", () => {
+    const files = [{ uri: "file:///project/a.ts" }]
 
-      const configFn = hooks.config as (config: {
-        command?: Record<string, { template: string; description: string }>
-      }) => Promise<void>
-
-      await configFn({
-        command: {
-          "skill:greet": {
-            template: "external",
-            description: "external",
-          },
-        },
-      })
-
-      expect(warn).toHaveBeenCalledWith(
-        "[command-inject] command 'skill:greet' already exists in config, skipping injection"
-      )
+    expect(injectCommandPrompt(command, { text: "world", files })).toEqual({
+      text: "echo hello world",
+      files,
     })
   })
 })

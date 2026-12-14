@@ -39,20 +39,19 @@ Minimal guardrails for agents working in `opencode-command-inject`.
 ## Runtime
 - Bun runtime/tooling - scripts in `package.json`, Bun-specific typings in `tsconfig.json`, CI setup in `.github/workflows/test.yml`
 - Node.js 24 - npm publish workflow in `.github/workflows/release-npm.yml`
-- OpenCode plugin host - plugin entry exported from `index.ts` and `src/plugin.ts` via `@opencode-ai/plugin`
+- OpenCode plugin host - plugin entry exported from `index.ts` and `src/plugin.ts` via `@opencode/plugin`
 - Bun - install and script runner used by `package.json` scripts and GitHub Actions in `.github/workflows/test.yml`
 - Lockfile: present (`bun.lock`)
 ## Frameworks
-- `@opencode-ai/plugin` ^1.2.15 - OpenCode plugin API used in `src/plugin.ts` and `src/plugin/command-inject.ts`
+- `@opencode/plugin` ^2.5.1 - OpenCode plugin API used in `src/plugin.ts` and `src/plugin/command-inject.ts`
 - `zod` ^3.25.0 - runtime config validation and schema source in `src/config/schema.ts`
 - Vitest ^3.2.4 - test runner referenced by `package.json` and used by `src/**/*.test.ts`
 - TypeScript ^5.7.3 - static typecheck via `package.json` and `tsconfig.json`
 - ESLint 9 + `@typescript-eslint/*` - linting via `eslint.config.js`
 - `zod-to-json-schema` 3.24.1 - schema generation in `scripts/generate-schema.ts`
 ## Key Dependencies
-- `@opencode-ai/plugin` - plugin contract for injecting commands into OpenCode from `src/plugin.ts`
+- `@opencode/plugin` - plugin contract for registering commands into OpenCode from `src/plugin.ts`
 - `zod` - validates config loaded by `src/config/loader.ts` and defines the published schema in `src/config/schema.ts`
-- `@opencode-ai/sdk` - development dependency for OpenCode ecosystem compatibility from `package.json`
 - `zod-to-json-schema` - publishes editor-consumable schema artifact from `scripts/generate-schema.ts`
 - `@types/bun` - Bun runtime typings enabled in `tsconfig.json`
 ## Configuration
@@ -78,7 +77,7 @@ Minimal guardrails for agents working in `opencode-command-inject`.
 - Keep related tests co-located with implementation using the same basename plus `.test.ts`, such as `src/config/schema.ts` + `src/config/schema.test.ts` and `src/skills/discovery.ts` + `src/skills/discovery.test.ts`.
 - Use camelCase for functions and helpers, such as `createCommandInjectPlugin` in `src/plugin.ts`, `buildCommandName` in `src/command-sources/command-name-prefix.ts`, and `loadPluginConfig` in `src/config/loader.ts`.
 - Use verb-first names for behavior and boolean-style names for control flags, such as `mergeSkillInputs`, `resolveDynamicCommandCollisions`, `getEnvConfigPath`, and `shouldDiscover` in `src/plugin.ts` / `src/config/loader.ts`.
-- Use camelCase for locals and params, including descriptive intermediate names like `existingResolvedDynamicCommands` in `src/plugin/command-inject.ts` and `sourceCommandNamePrefix` in `src/command-sources/command-name-prefix.ts`.
+- Use camelCase for locals and params, including descriptive intermediate names like `existingCommands` in `src/plugin.ts` and `sourceCommandNamePrefix` in `src/command-sources/command-name-prefix.ts`.
 - Reserve UPPER_SNAKE_CASE for module constants, such as `ENV_CONFIG_PATH` and `CONFIG_FILE_NAME` in `src/config/loader.ts` and `SKILL_PREFIX` in `src/skills/discovery.ts`.
 - Use PascalCase for interfaces and exported types, such as `CommandInjectConfig` in `src/config/types.ts`, `CommandInfo` in `src/command-sources/types.ts`, and `LoadedSkillDefinition` in `src/skills/types.ts`.
 - Prefer `interface` for object shapes and `type` for unions/aliases, such as `PackageManager` in `src/command-sources/npm-scripts-runner.ts`.
@@ -87,7 +86,6 @@ Minimal guardrails for agents working in `opencode-command-inject`.
 - Keep short guard clauses and early returns, as seen in `src/config/loader.ts`, `src/skills/load-skill.ts`, and `src/command-sources/skill-source.ts`.
 - ESLint is configured in `eslint.config.js` with `@eslint/js` and `@typescript-eslint` for `src/**/*.ts`.
 - Follow repo lint rules from `eslint.config.js`: `@typescript-eslint/no-explicit-any` is an error, `no-undef` is off, and `no-console` is off.
-- Treat the single `any` exception in `src/plugin/command-inject.ts` line 194 as a narrowly-scoped escape hatch; if another escape is required, isolate it and document it with an inline disable comment.
 ## TypeScript Strictness
 - `tsconfig.json` enables `strict: true`, `noEmit: true`, `moduleResolution: "Bundler"`, and Bun/Vitest types.
 - Use explicit return types on exported functions and methods, such as `loadPluginConfig(...): Promise<CommandInjectConfig>` in `src/config/loader.ts` and `load(...): Promise<CommandInfo[]>` in source classes under `src/command-sources/`.
@@ -109,7 +107,7 @@ Minimal guardrails for agents working in `opencode-command-inject`.
 - Not used. Follow the existing pattern of expressive names plus focused inline comments instead of block docs.
 ## Function Design
 - Keep helpers small and focused where possible, such as `buildSkillTemplate` in `src/skills/load-skill.ts`, `getEnvConfigPath` in `src/config/loader.ts`, and `injectCommandArguments` in `src/command-sources/template.ts`.
-- Larger orchestrators may stay in one file when they centralize policy, such as `createCommandInjectHooks` in `src/plugin/command-inject.ts` and `discoverSkills` in `src/skills/discovery.ts`.
+- Larger orchestrators may stay in one file when they centralize policy, such as `collectInjectedCommands` in `src/plugin/command-inject.ts` and `discoverSkills` in `src/skills/discovery.ts`.
 - Prefer a single options object for exported orchestration APIs, such as `createCommandInjectPlugin(options)` in `src/plugin.ts`, `buildCommandName({...})` in `src/command-sources/command-name-prefix.ts`, and `discoverSkills(options)` in `src/skills/discovery.ts`.
 - Use constructor injection for per-source config, as in `src/command-sources/makefile-source.ts`, `src/command-sources/npm-scripts-source.ts`, and `src/command-sources/skill-source.ts`.
 - Return empty collections or `{}` for recoverable missing state instead of null-heavy APIs, such as `loadPluginConfig` in `src/config/loader.ts` and `load()` methods in `src/command-sources/*-source.ts`.
@@ -137,8 +135,8 @@ Minimal guardrails for agents working in `opencode-command-inject`.
 
 ## Pattern Overview
 - `index.ts` is a thin package entry that re-exports the plugin factory from `src/plugin.ts`.
-- `src/plugin.ts` orchestrates config loading, optional skill discovery, manual/discovered skill merging, and hook construction.
-- `src/plugin/command-inject.ts` is the runtime composition layer that instantiates enabled sources, aggregates commands, resolves collisions, mutates OpenCode config, and expands command templates at execution time.
+- `src/plugin.ts` orchestrates config loading, optional skill discovery, manual/discovered skill merging, and V2 plugin setup.
+- `src/plugin/command-inject.ts` is the runtime composition layer that instantiates enabled sources, aggregates commands, resolves collisions, and expands command templates at execution time.
 ## Layers
 - Purpose: Expose the public plugin API consumed by OpenCode.
 - Location: `index.ts`
@@ -150,9 +148,9 @@ Minimal guardrails for agents working in `opencode-command-inject`.
 - Contains: `createCommandInjectPlugin()`, `mergeSkillInputs()`, and the default `CommandInjectPlugin` export.
 - Depends on: `src/config/index.ts`, `src/skills/discovery.ts`, `src/skills/normalize-skill-name.ts`, `src/plugin/command-inject.ts`.
 - Used by: `index.ts` and tests in `src/plugin.test.ts`.
-- Purpose: Translate loaded inputs into OpenCode hooks.
+- Purpose: Translate loaded inputs into injectable OpenCode commands.
 - Location: `src/plugin/command-inject.ts`
-- Contains: `createCommandInjectHooks()` plus collision resolution for dynamic commands against existing commands and config commands.
+- Contains: `collectInjectedCommands()` plus collision resolution for dynamic commands against existing commands.
 - Depends on: `src/command-sources/index.ts`, `src/command-sources/template.ts`, `src/config/types.ts`.
 - Used by: `src/plugin.ts` and tests in `src/plugin/command-inject.test.ts`.
 - Purpose: Provide a uniform interface for each command-producing source.
@@ -171,7 +169,7 @@ Minimal guardrails for agents working in `opencode-command-inject`.
 - Depends on: Node filesystem/path APIs and `src/command-sources/errors.ts`.
 - Used by: `src/plugin.ts` and `src/command-sources/skill-source.ts`.
 ## Data Flow
-- Runtime state is ephemeral and function-scoped. `src/plugin/command-inject.ts` keeps `catalog` and `injectedNames` in closure state per plugin instance instead of using global state.
+- Runtime state is ephemeral and function-scoped. `src/plugin.ts` loads config and sources during plugin setup and passes the resolved commands into a command transform instead of using global state.
 - Configuration is recomputed at plugin initialization via `src/config/loader.ts`; no persistent cache exists inside `src/`.
 - Command ordering is preserved by insertion order in `src/command-sources/aggregator.ts` and by source instantiation order in `src/plugin/command-inject.ts`.
 ## Key Abstractions
@@ -195,11 +193,11 @@ Minimal guardrails for agents working in `opencode-command-inject`.
 - Triggers: Package import by OpenCode or tests.
 - Responsibilities: Re-export public plugin symbols only.
 - Location: `src/plugin.ts`
-- Triggers: `CommandInjectPlugin` initialization inside OpenCode.
-- Responsibilities: Load config, optionally discover skills, merge manual/discovered skill inputs, and build hooks.
+- Triggers: OpenCode V2 plugin setup inside `CommandInjectPlugin`.
+- Responsibilities: Load config, optionally discover skills, merge manual/discovered skill inputs, and register commands.
 - Location: `src/plugin/command-inject.ts`
-- Triggers: Plugin constructor calling `createCommandInjectHooks()`.
-- Responsibilities: Build enabled dynamic sources, aggregate commands, resolve collisions, inject `config.command`, and intercept command execution.
+- Triggers: Plugin setup calling `collectInjectedCommands()`.
+- Responsibilities: Build enabled dynamic sources, aggregate commands, resolve collisions, and expand command templates at execution time.
 - Location: `scripts/generate-schema.ts`
 - Triggers: `bun run generate-schema` from `package.json` and CI in `.github/workflows/test.yml`.
 - Responsibilities: Convert `CommandInjectConfigSchema` from `src/config/schema.ts` into `opencode-command-inject.schema.json`.
