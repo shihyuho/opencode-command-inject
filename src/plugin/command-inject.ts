@@ -1,4 +1,3 @@
-import type { Hooks } from "@opencode-ai/plugin"
 import {
   SkillCommandSource,
   aggregateCommandSources,
@@ -23,8 +22,7 @@ export interface CommandInjectOptions {
 function resolveDynamicCommandCollisions(
   commands: readonly CommandInfo[],
   reservedNames: ReadonlySet<string>,
-  logger: Logger,
-  collisionTarget: "existing command" | "config command"
+  logger: Logger
 ): CommandInfo[] {
   const groups = new Map<string, CommandInfo[]>()
   for (const command of commands) {
@@ -65,7 +63,7 @@ function resolveDynamicCommandCollisions(
       }
 
       logger.warn(
-        `[command-inject] customized command name collision on '${command.name}' with ${collisionTarget}; falling back to canonical names: ${fallbackCommands
+        `[command-inject] customized command name collision on '${command.name}' with existing command; falling back to canonical names: ${fallbackCommands
           .map((fallbackCommand) => `${fallbackCommand.sourceId ?? "dynamic"} -> ${fallbackCommand.name}`)
           .join(", ")}`
       )
@@ -75,10 +73,8 @@ function resolveDynamicCommandCollisions(
     if (collidesWithReserved) {
       if (hasCustomizedCommand) {
         logger.warn(
-          `[command-inject] customized command name collision on '${command.name}' with ${collisionTarget}; attempted canonical fallback but names still collide, keeping existing`
+          `[command-inject] customized command name collision on '${command.name}' with existing command; attempted canonical fallback but names still collide, keeping existing`
         )
-      } else if (collisionTarget === "config command") {
-        resolved.push(...group)
       } else {
         logger.warn(
           `[command-inject] duplicate command '${command.name}' from dynamic sources, keeping existing`
@@ -101,11 +97,7 @@ function resolveDynamicCommandCollisions(
   return resolved
 }
 
-export async function createCommandInjectHooks(
-  options: CommandInjectOptions
-): Promise<Partial<Hooks>> {
-  const injectedNames = new Set<string>()
-  let catalog = new Map<string, CommandInfo>()
+function createDynamicSources(options: CommandInjectOptions): CommandSource[] {
   const dynamicSources: CommandSource[] = []
 
   if (!options.config?.sources?.makefile?.disable) {
@@ -140,59 +132,38 @@ export async function createCommandInjectHooks(
     )
   }
 
-  const dynamicCommands = await aggregateCommandSources(dynamicSources, {
+  return dynamicSources
+}
+
+/**
+ * Loads every enabled source and returns only the commands that do not collide
+ * with commands already registered in OpenCode.
+ */
+export async function collectInjectedCommands(
+  options: CommandInjectOptions
+): Promise<CommandInfo[]> {
+  const dynamicCommands = await aggregateCommandSources(createDynamicSources(options), {
     rootDir: options.projectRoot,
     logger: options.logger,
   })
 
-  const existingNames = new Set(options.existingCommands.map((cmd) => cmd.name))
-  const existingResolvedDynamicCommands = resolveDynamicCommandCollisions(
+  return resolveDynamicCommandCollisions(
     dynamicCommands,
-    existingNames,
-    options.logger,
-    "existing command"
+    new Set(options.existingCommands.map((command) => command.name)),
+    options.logger
   )
+}
 
+/**
+ * Replaces `$ARGUMENTS` in the command template with the text supplied after
+ * the command name.
+ */
+export function injectCommandPrompt<P extends { text: string }>(
+  command: CommandInfo,
+  prompt: P
+): P {
   return {
-    config: async (config) => {
-      if (!config.command) {
-        config.command = {}
-      }
-
-      injectedNames.clear()
-      const configResolvedDynamicCommands = resolveDynamicCommandCollisions(
-        existingResolvedDynamicCommands,
-        new Set(Object.keys(config.command)),
-        options.logger,
-        "config command"
-      )
-
-      catalog = new Map(options.existingCommands.map((command) => [command.name, command]))
-      for (const command of configResolvedDynamicCommands) {
-        catalog.set(command.name, command)
-      }
-
-      for (const cmd of catalog.values()) {
-        if (config.command[cmd.name]) {
-          options.logger.warn(
-            `[command-inject] command '${cmd.name}' already exists in config, skipping injection`
-          )
-          continue
-        }
-        injectedNames.add(cmd.name)
-        config.command[cmd.name] = {
-          template: cmd.template,
-          description: cmd.description,
-        }
-      }
-    },
-    "command.execute.before": async (inp, output) => {
-      if (!injectedNames.has(inp.command)) return
-      const cmd = catalog.get(inp.command)
-      if (!cmd) return
-      const text = injectCommandArguments(cmd.template, inp.arguments)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      output.parts.unshift({ type: "text", text } as any)
-    },
+    ...prompt,
+    text: injectCommandArguments(command.template, prompt.text),
   }
 }

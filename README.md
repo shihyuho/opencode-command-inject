@@ -6,8 +6,10 @@ Auto-inject project commands into OpenCode. Finds `Makefile` targets, `package.j
 
 ## Prerequisites
 
-- [OpenCode CLI](https://opencode.ai) installed
+- [OpenCode](https://opencode.ai) V2 installed
 - A project with `Makefile`, `package.json`, or local skills
+
+> This package targets the OpenCode V2 plugin API. OpenCode V1 requires the previous 1.x release.
 
 ## Installation
 
@@ -16,7 +18,7 @@ Add the plugin to your OpenCode config (`~/.config/opencode/opencode.json`):
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["opencode-command-inject@latest"]
+  "plugins": ["opencode-command-inject@latest"]
 }
 ```
 
@@ -120,7 +122,7 @@ Link locally in your OpenCode config:
 
 ```json
 {
-  "plugin": ["file:///path/to/opencode-command-inject"]
+  "plugins": ["file:///path/to/opencode-command-inject"]
 }
 ```
 
